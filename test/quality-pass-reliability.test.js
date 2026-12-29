@@ -17,7 +17,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, readdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 
 // ─── Module imports (env overrides must happen BEFORE the imports) ───────────
@@ -26,10 +26,11 @@ import { join, dirname } from 'node:path'
 const TMP_ROOT = mkdtempSync(join(tmpdir(), 'fcm-reliability-'))
 process.env.FCM_CONFIG_DIR = join(TMP_ROOT, 'fcm-config')
 
-// 📖 os.homedir() honours $HOME on macOS/Linux: point it at a throwaway dir so
-// 📖 the opencode/kilo config helpers never touch the real user files.
+// 📖 Route both POSIX and Windows home resolution to a throwaway directory.
 process.env.HOME = join(TMP_ROOT, 'home')
+process.env.USERPROFILE = process.env.HOME
 mkdirSync(process.env.HOME, { recursive: true })
+assert.equal(homedir(), process.env.HOME, 'test profile must isolate os.homedir()')
 
 const {
   getApiKey,
