@@ -1,0 +1,1185 @@
+--- a/src/core/router-daemon.js
++++ b/src/core/router-daemon.js
+@@ -33,7 +33,7 @@
+ import { existsSync, readFileSync } from 'node:fs'
+ import { dirname, join, resolve as resolvePath, sep as pathSep } from 'node:path'
+ import { fork, execFileSync } from 'node:child_process'
+-import { randomUUID, timingSafeEqual } from 'node:crypto'
++import { randomUUID, timingSafeEqual, createHash } from 'node:crypto'
+ import { appendFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+ import { homedir, tmpdir } from 'node:os'
+ import { fileURLToPath } from 'node:url'
+@@ -58,6 +58,7 @@
+ import { atomicWriteJson, safeJsonParse, sleep, maskApiKey, isRouteableProvider } from './shared-helpers.js'
+ import { normalizeRequestBody } from './schema-normalizer.js'
+ import { pickNextCandidate } from './model-family.js'
++import { RequestScheduler } from './fcm00-scheduler.js'
+ // 📖 Shared install-target list (same order the TUI Z-cycle and web/server.js use)
+ import { getInstallTargetModes } from './endpoint-installer.js'
+ import {
+@@ -170,10 +171,25 @@
+   return mutated
+ }
+ 
++// MiniMax on Gonka includes a complete reasoning prefix in assistant content.
++export function normalizeGonkaMiniMaxResponse(data) {
++  let changed = false
++  for (const choice of data?.choices || []) {
++    const message = choice?.message
++    if (typeof message?.content !== 'string') continue
++    const match = /^\s*<think>([\s\S]*?)<\/think>\s*([\s\S]+)$/.exec(message.content)
++    if (!match || !match[2].trim()) continue
++    message.reasoning_content ??= match[1]
++    message.content = match[2].trimStart()
++    changed = true
++  }
++  return changed
++}
++
+ export const MAX_REQUEST_LOG = 200
+ export const MAX_SSE_CLIENTS = 10
+ export const MAX_SSE_CLIENTS_PER_ORIGIN = 5
+-export const MAX_CONCURRENT_REQUESTS = 50
++export const MAX_CONCURRENT_REQUESTS = 80
+ export const MAX_PROBE_WINDOW = 20
+ const TOKEN_FLUSH_INTERVAL_MS = 60000
+ const CONFIG_RELOAD_INTERVAL_MS = 10000
+@@ -693,7 +709,7 @@
+   }
+ }
+ 
+-export function cloneHeadersForUpstream(reqHeaders, apiKey, providerKey) {
++export function cloneHeadersForUpstream(reqHeaders, apiKey, providerKey, conversationBody = null) {
+   const headers = {}
+   for (const [key, value] of Object.entries(reqHeaders || {})) {
+     const lower = key.toLowerCase()
+@@ -724,6 +740,21 @@
+   // 📖 This function builds headers for BOTH health probes and real forwarded
+   // 📖 traffic, so applying it here covers every upstream call in one place.
+   Object.assign(headers, getProviderSessionHeaders(providerKey))
++  if (providerKey === 'groq') {
++    // Identify the actual upstream HTTP client, regardless of the local SDK.
++    for (const key of Object.keys(headers)) if (key.toLowerCase() === 'user-agent') delete headers[key]
++    headers['User-Agent'] = 'FCM-Router/0.6.5'
++  }
++  if (providerKey === 'opencode-go') {
++    const incoming = Object.entries(reqHeaders || {}).find(([key, value]) => key.toLowerCase() === 'x-opencode-session' && typeof value === 'string')?.[1]
++    const nativeSession = Object.entries(reqHeaders || {}).find(([key, value]) => ['x-session-id', 'x-codex-session-id', 'session-id'].includes(key.toLowerCase()) && typeof value === 'string')?.[1]
++    const firstUser = conversationBody?.messages?.find(message => message.role === 'user')?.content
++    const anchor = nativeSession || conversationBody?.metadata?.session_id || conversationBody?.session_id || firstUser
++    const derived = anchor ? `fcm00-${createHash('sha256').update(JSON.stringify(anchor)).digest('hex').slice(0, 32)}` : getProviderSessionHeaders(providerKey)['x-opencode-session'] || 'fcm00-health-probe'
++    for (const key of Object.keys(headers)) if (['user-agent', 'x-opencode-session'].includes(key.toLowerCase())) delete headers[key]
++    headers['User-Agent'] = 'fcm00-coding-router/0.6.5'
++    headers['x-opencode-session'] = incoming || derived
++  }
+   return headers
+ }
+ 
+@@ -1139,6 +1170,29 @@
+     this.quotaPauses = new Map()
+     this.requestLog = []
+     this.activeRequests = new Map()
++    this.scheduler = new RequestScheduler({ statePath: persistConfig ? join(homedir(), '.fcm00-scheduler.json') : null, logger })
++    // FCM 00: age-based rotation among healthy models; Gonka shares one quota.
++    this.lastRouted = new Map()
++    this.routeSequence = 0
++    this.gonkaRequestTimes = []
++    this.gonkaPauseUntil = 0
++    this.plusvibePauseUntil = 0
++    this.gonkaBudgetPath = persistConfig ? join(homedir(), '.fcm00-gonka-budget.json') : null
++    if (this.gonkaBudgetPath && existsSync(this.gonkaBudgetPath)) {
++      try {
++        const budget = JSON.parse(readFileSync(this.gonkaBudgetPath, 'utf8'))
++        if (!Array.isArray(budget.requestTimes) || !budget.requestTimes.every(Number.isFinite)) {
++          throw new Error('invalid Gonka budget')
++        }
++        this.gonkaRequestTimes = budget.requestTimes.filter((at) => at > Date.now() - 60_000)
++        this.gonkaPauseUntil = budget.paymentBlocked ? Infinity : Number(budget.pauseUntil) || 0
++        this.plusvibePauseUntil = budget.plusvibePaymentBlocked ? Infinity : Number(budget.plusvibePauseUntil) || 0
++      } catch {
++        this.gonkaPauseUntil = Infinity
++        this.plusvibePauseUntil = Infinity
++        this.logger.warn('Shared provider budget state invalid; providers paused')
++      }
++    }
+     this.sseClients = new Set()
+     this.lastProbeAt = null
+     this.totalRequestsRouted = 0
+@@ -1322,9 +1376,11 @@
+       // discards user failover tuning (requestTimeoutMs, streamStall, and
+       // the v2-only fields) on every 10s tick. The raw file is adopted
+       // as-is; routerConfig() normalizes on read.
++      const previousProbeConfig = JSON.stringify([this.routerConfig().probeMode, this.routerConfig().probeIntervals, this.getSet()])
+       this.config = nextConfig
+       this.refreshRouteState()
+-      this.scheduleProbeLoop()
++      const nextProbeConfig = JSON.stringify([this.routerConfig().probeMode, this.routerConfig().probeIntervals, this.getSet()])
++      if (previousProbeConfig !== nextProbeConfig) this.scheduleProbeLoop()
+       this.broadcast('config', { activeSet: this.routerConfig().activeSet })
+       this.logger.debug('Router config reloaded from disk')
+     } catch (error) {
+@@ -1374,7 +1430,7 @@
+       bodyReadTimeoutMs: clampIntV2(raw.bodyReadTimeoutMs, DEFAULT_BODY_READ_TIMEOUT_MS, { min: 5000, max: 300000 }),
+       totalBudgetMs: clampIntV2(raw.totalBudgetMs, DEFAULT_TOTAL_BUDGET_MS, { min: 10000, max: 600000 }),
+       contentValidation: ['strict', 'basic', 'off'].includes(validation) ? validation : DEFAULT_CONTENT_VALIDATION,
+-      lastResortModel: parseLastResortModel(raw.lastResortModel),
++      lastResortModel: null,
+     }
+   }
+ 
+@@ -1639,29 +1695,65 @@
+     })
+   }
+ 
+-  // 📖 getRoutingCandidates - the ordered list of models the router will try,
+-  // 📖 in EXACT attempt order. This is the heart of routing.
+-  // 📖
+-  // 📖 Strategy (priority-first): the user's priority order is authoritative.
+-  // 📖 A model ranked #1 is always tried first while it is healthy, even if a
+-  // 📖 lower-priority model has a better health score. The health score is only
+-  // 📖 used to break ties between models that share the same priority - which
+-  // 📖 happens in practice when multiple models tie because they have no probe
+-  // 📖 data yet (cold start) or identical stats.
+-  // 📖
+-  // 📖 Why: before this, priority was only 20% of the score and a fast
+-  // 📖 low-priority model could steal traffic from a deliberately higher-ranked
+-  // 📖 one (see issue #120 - GPT-OSS 120B served despite higher-priority models
+-  // 📖 being healthy). Users set the fallback chain on purpose; routing must
+-  // 📖 respect it.
+-  // 📖
+-  // 📖 Circuit-breaker safety is preserved: CLOSED (healthy) models always come
+-  // 📖 before HALF_OPEN (probing after cooldown) models, so a recovering model
+-  // 📖 never pre-empts a known-good one.
++  // FCM 00 balances healthy candidates, with a persistent shared Gonka budget.
++  gonkaAvailable(now = Date.now()) {
++    this.gonkaRequestTimes = this.gonkaRequestTimes.filter((at) => at > now - 60_000)
++    return now >= this.gonkaPauseUntil && this.gonkaRequestTimes.length < 5
++  }
++
++  saveGonkaBudget() {
++    if (!this.gonkaBudgetPath) return true
++    try {
++      atomicWriteJson(this.gonkaBudgetPath, {
++        requestTimes: this.gonkaRequestTimes,
++        pauseUntil: Number.isFinite(this.gonkaPauseUntil) ? this.gonkaPauseUntil : 0,
++        paymentBlocked: this.gonkaPauseUntil === Infinity,
++        plusvibePauseUntil: Number.isFinite(this.plusvibePauseUntil) ? this.plusvibePauseUntil : 0,
++        plusvibePaymentBlocked: this.plusvibePauseUntil === Infinity,
++      })
++      return true
++    } catch {
++      this.gonkaPauseUntil = Infinity
++      this.plusvibePauseUntil = Infinity
++      this.logger.warn('Shared provider budget write failed; providers paused')
++      return false
++    }
++  }
++
++  providerAvailable(provider) {
++    if (provider === 'gonka') return this.gonkaAvailable()
++    if (provider === 'plusvibe') return Date.now() >= this.plusvibePauseUntil
++    return true
++  }
++
++  reserveProviderRequest(provider) {
++    if (!this.providerAvailable(provider)) return false
++    if (provider !== 'gonka') return true
++    this.gonkaRequestTimes.push(Date.now())
++    return this.saveGonkaBudget()
++  }
++
++  noteProviderStatus(provider, status, retryAfterMs = null) {
++    if (status !== 402 && status !== 429) return
++    const field = provider === 'gonka' ? 'gonkaPauseUntil' : provider === 'plusvibe' ? 'plusvibePauseUntil' : null
++    if (!field) return
++    const cooldown = Math.max(60_000, Math.min(Number(retryAfterMs) || 0, 15 * 60_000))
++    this[field] = status === 402 ? Infinity : Math.max(this[field], Date.now() + cooldown)
++    this.saveGonkaBudget()
++  }
++
+   getRoutingCandidates(set, { trace = null, blockedProviders = null } = {}) {
+     const scored = this.scoreCandidates(set)
+     const usable = []
+     for (const candidate of scored) {
++      if (!this.scheduler.isApproved(candidate.key)) {
++        traceSkip(trace, candidate.key, 'model_not_approved')
++        continue
++      }
++      if (!this.providerAvailable(candidate.provider)) {
++        traceSkip(trace, candidate.key, 'provider_quota_guard')
++        continue
++      }
+       if (blockedProviders?.has(candidate.provider)) {
+         traceSkip(trace, candidate.key, 'provider_blocked')
+         continue
+@@ -1695,23 +1787,25 @@
+       }
+       usable.push(candidate)
+     }
+-    // 📖 New ordering: prioritize by explicit priority first, then by circuit state
+-    // 📖 (CLOSED before DEGRADED before HALF_OPEN), and finally by health score
+-    // 📖 (higher is better). This ensures a higher-priority model is never
+-    // 📖 skipped just because it is in HALF_OPEN while a lower-priority CLOSED
+-    // 📖 model is available. DEGRADED (failing, not yet tripped) still routes.
++    // Health and recent failures precede load distribution. Within the same
++    // health class choose the least busy model, then the least recently used.
+     const stateOrder = { CLOSED: 0, DEGRADED: 1, HALF_OPEN: 2 }
++    const inFlightByModel = new Map()
++    for (const request of this.activeRequests.values()) {
++      if (request.current_model) {
++        inFlightByModel.set(request.current_model, (inFlightByModel.get(request.current_model) || 0) + 1)
++      }
++    }
+     const comparator = (a, b) => {
+-      if (a.priority !== b.priority) return a.priority - b.priority
+-      const aState = a.circuit?.state || 'UNKNOWN'
+-      const bState = b.circuit?.state || 'UNKNOWN'
+-      if (aState !== bState) {
+-        const aRank = stateOrder[aState] ?? 3
+-        const bRank = stateOrder[bState] ?? 3
+-        return aRank - bRank
+-      }
+-      // higher score first
+-      return b.score - a.score
++      const healthRank = (stateOrder[a.circuit?.state] ?? 3) - (stateOrder[b.circuit?.state] ?? 3)
++      if (healthRank) return healthRank
++      const recentFailure = Number(a.stats.last?.ok === false) - Number(b.stats.last?.ok === false)
++      if (recentFailure) return recentFailure
++      const load = (inFlightByModel.get(a.key) || 0) - (inFlightByModel.get(b.key) || 0)
++      if (load) return load
++      const age = (this.lastRouted.get(a.key) || 0) - (this.lastRouted.get(b.key) || 0)
++      if (age) return age
++      return b.score - a.score || a.priority - b.priority
+     }
+     return usable.sort(comparator)
+   }
+@@ -1722,7 +1816,10 @@
+   // 📖 (routingOrder[0]) and label every entry as Primary vs Fallback.
+   // 📖 Cheap to compute: reuses getRoutingCandidates + already-recorded health.
+   getRoutingOrder(set) {
+-    return this.getRoutingCandidates(set).map((candidate) => ({
++    const candidates = this.getRoutingCandidates(set)
++    const next = this.scheduler.choose(candidates)
++    const ordered = next ? [next, ...candidates.filter(candidate => candidate !== next)] : candidates
++    return ordered.map((candidate) => ({
+       key: candidate.key,
+       provider: candidate.provider,
+       model: candidate.model,
+@@ -1834,12 +1931,16 @@
+ 
+   async runWebBenchmark(providerKey, modelId) {
+     const key = modelKey(providerKey, modelId)
++    if (!this.scheduler.isApproved(key)) return { ok: false, code: 'NOT_APPROVED', error: 'Model is outside the approved free/low-cost pool' }
+     if (this.webBenchmarkRunning.has(key)) return { skipped: true }
+     const source = sources[providerKey]
+     if (!source?.url) {
+       return { ok: false, code: 'UNSUPPORTED', totalMs: 0, error: 'Provider has no benchmark URL', retries: 0 }
+     }
+ 
++    const lease = this.scheduler.tryProbe({ key, provider: providerKey, model: modelId }, provider => this.reserveProviderRequest(provider))
++    if (!lease) return { ok: false, code: 'CAPACITY_BUSY', error: 'Provider capacity is reserved for queued coding requests' }
++    let benchmarkResult = null
+     this.webBenchmarkRunning.add(key)
+     this.broadcastWebState()
+     try {
+@@ -1849,7 +1950,11 @@
+         providerKey,
+         url: source.url,
+         timeoutMs: BENCHMARK_TIMEOUT_MS,
++        maxRetries: 1,
+       })
++      const status = result.ok ? 200 : Number(result.code)
++      benchmarkResult = { status: Number.isFinite(status) ? status : null, latencyMs: result.totalMs }
++      this.noteProviderStatus(providerKey, benchmarkResult.status)
+       this.webBenchmarkResults.set(key, result)
+       return result
+     } catch (err) {
+@@ -1857,6 +1962,7 @@
+       this.webBenchmarkResults.set(key, fallback)
+       return fallback
+     } finally {
++      this.scheduler.release(lease, benchmarkResult)
+       this.webBenchmarkRunning.delete(key)
+       this.broadcastWebState()
+     }
+@@ -1870,14 +1976,15 @@
+       const providerKey = typeof item?.providerKey === 'string' ? item.providerKey : ''
+       const modelId = typeof item?.modelId === 'string' ? item.modelId : ''
+       const key = modelKey(providerKey, modelId)
+-      if (!this.modelCatalog.has(key) || seen.has(key)) continue
++      if (!this.scheduler.isApproved(key) || !this.modelCatalog.has(key) || seen.has(key)) continue
+       seen.add(key)
+       knownModels.push({ providerKey, modelId, key })
+     }
+ 
+-    const fallbackModels = knownModels.length > 0
++    const fallbackModels = Array.isArray(models) && models.length > 0
+       ? knownModels
+-      : [...this.modelCatalog.values()].filter((m) => sources[m.providerKey]?.url && !sources[m.providerKey]?.cliOnly)
++      : [...this.modelCatalog.values()].filter(m => this.scheduler.isApproved(modelKey(m.providerKey, m.modelId)) && sources[m.providerKey]?.url && !sources[m.providerKey]?.cliOnly)
++    if (!fallbackModels.length) return { started: false, error: 'No approved models to benchmark' }
+ 
+     this.webGlobalBenchmarkRunning = true
+     this.webGlobalBenchmarkTotal = fallbackModels.length
+@@ -1955,6 +2062,7 @@
+         return Boolean(cb?.authError || cb?.stale)
+       }).length,
+       inFlight: this.inFlight,
++      scheduler: this.scheduler.snapshot(),
+       shuttingDown: this.shuttingDown,
+       probeMode: router.probeMode,
+       lastProbeAt: this.lastProbeAt ? new Date(this.lastProbeAt).toISOString() : null,
+@@ -2031,6 +2139,7 @@
+         at: r.at,
+         model: r.model,
+         current_model: r.current_model,
++        queue_wait_ms: r.queueWaitMs || 0,
+         attempts: r.attempts,
+         tokens: r.tokens,
+         stalled: r.stalled
+@@ -2047,6 +2156,7 @@
+ 
+   async probeCandidate(candidate, { eco = false } = {}) {
+     const key = modelKey(candidate.provider, candidate.model)
++    if (!this.scheduler.isApproved(key)) return
+     const apiKey = this.getApiKeyForProvider(candidate.provider)
+     if (!apiKey && !this.isProviderKeyless(candidate.provider)) {
+       this.markAuthError(key, 'missing API key')
+@@ -2061,8 +2171,14 @@
+     const controller = new AbortController()
+     const timeout = setTimeout(() => controller.abort(), 10000)
+     const started = performance.now()
++    let lease = null
++    let probeResult = null
+     try {
+       const modelsUrl = eco ? buildProviderModelsUrl(candidate.provider) : null
++      if (!modelsUrl) {
++        lease = this.scheduler.tryProbe(candidate, provider => this.reserveProviderRequest(provider))
++        if (!lease) return
++      }
+       const response = modelsUrl
+         ? await fetch(modelsUrl, {
+             method: 'GET',
+@@ -2080,6 +2196,8 @@
+             signal: controller.signal,
+           })
+       const latencyMs = Math.round(performance.now() - started)
++      probeResult = { status: response.status, latencyMs, retryAfterMs: parseRetryAfterMs(response.headers.get('retry-after')) }
++      this.noteProviderStatus(candidate.provider, response.status)
+       if (response.ok) {
+         this.markSuccess(key)
+         this.recordProbeResult(key, { ok: true, latencyMs, code: response.status })
+@@ -2097,6 +2215,7 @@
+       this.markFailure(key, detail)
+     } finally {
+       clearTimeout(timeout)
++      this.scheduler.release(lease, probeResult)
+     }
+   }
+ 
+@@ -2396,10 +2515,11 @@
+ 
+   resolvePinnedCandidate(pinned) {
+     const key = modelKey(pinned.provider, pinned.model)
++    if (!this.scheduler.isApproved(key)) return { error: 'Model is outside the approved free/low-cost pool' }
+     const catalog = this.modelCatalog.get(key)
+     if (!catalog) return { error: `Unknown model: ${key}` }
+     if (!isRouteableProvider(pinned.provider, sources)) return { error: `Provider is not routeable: ${pinned.provider}` }
+-    if (!this.getApiKeyForProvider(pinned.provider)) return { error: `No API key configured for ${pinned.provider}` }
++    if (!this.getApiKeyForProvider(pinned.provider) && !this.isProviderKeyless(pinned.provider)) return { error: `No API key configured for ${pinned.provider}` }
+     const breaker = this.breakers.get(key) || {}
+     return {
+       candidate: {
+@@ -2552,8 +2672,14 @@
+ 
+     const settings = this.failoverSettings()
+     const maxAttempts = pinned ? 1 : Math.min(1 + this.routerConfig().failover.maxRetries, 6)
+-    const deadline = Date.now() + settings.totalBudgetMs
++    let upstreamDeadline = null
++    const queueDeadline = Date.now() + 180_000
+     const stream = body.stream === true
++    const queueAbort = new AbortController()
++    const abortQueue = () => queueAbort.abort()
++    req.once('aborted', abortQueue)
++    res.once('close', abortQueue)
++    if (req.aborted || res.destroyed) abortQueue()
+ 
+     this.inFlight += 1
+     const activeReq = {
+@@ -2568,133 +2694,96 @@
+     }
+     this.activeRequests.set(requestId, activeReq)
+     try {
+-      let candidates
++      let pinnedCandidate = null
+       if (pinned) {
+-        // 📖 Pinned tests deliberately bypass availability pre-skips (circuit
+-        // OPEN, quota pause): the point is a genuine attempt that feeds real
+-        // health data back into the breakers.
+         const resolved = this.resolvePinnedCandidate(pinned)
+         if (resolved.error) {
+           this.sendProtocolError(res, protocol, 400, resolved.error, requestId, { code: 'invalid_model' })
+           finishTrace(trace, { outcome: 'rejected', wallMs: Date.now() - started })
+           return
+         }
+-        candidates = [resolved.candidate]
+-      } else {
+-        candidates = this.getRoutingCandidates(set, { trace })
+-      }
+-
+-      if (candidates.length === 0) {
+-        this.sendAllModelsUnavailable(res, trace, set, requestId, protocol)
+-        return
+-      }
+-
++        pinnedCandidate = resolved.candidate
++      } else if (!set.models.some(model => this.scheduler.isApproved(modelKey(model.provider, model.model)))) {
++        this.sendProtocolError(res, protocol, 400, 'No approved models in this set', requestId, { code: 'no_approved_models' })
++        finishTrace(trace, { outcome: 'rejected', wallMs: Date.now() - started })
++        return
++      }
+       const tried = []
+       const failedKinds = []
+       const blockedProviders = new Set()
+-      let attemptIndex = 0
+-      const attemptChain = candidates.slice()
+-
+-      for (let index = 0; index < attemptChain.length && attemptIndex < maxAttempts; index += 1) {
+-        if (Date.now() > deadline) {
+-          this.logger.warn('Request retry budget exhausted; failing over to error', { request_id: requestId })
++      let previousCandidate = null
++      for (let attemptIndex = 0; attemptIndex < maxAttempts; attemptIndex += 1) {
++        const remaining = set.models.some(model => this.scheduler.isApproved(modelKey(model.provider, model.model))
++          && !tried.includes(modelKey(model.provider, model.model)) && !blockedProviders.has(model.provider))
++        if ((!pinned && !remaining) || (pinned && tried.length)) break
++        const deadline = Math.min(queueDeadline, upstreamDeadline ?? Infinity)
++        const admission = await this.scheduler.acquire({
++          deadline,
++          signal: queueAbort.signal,
++          externalReserve: provider => this.reserveProviderRequest(provider),
++          candidates: () => {
++            if (pinnedCandidate) return this.providerAvailable(pinnedCandidate.provider) ? [pinnedCandidate] : []
++            const candidates = this.getRoutingCandidates(set, { blockedProviders }).filter(candidate => !tried.includes(candidate.key))
++            if (previousCandidate) {
++              const preferred = pickNextCandidate({ candidates, failedCandidate: previousCandidate, triedKeys: new Set(tried), blockedProviders, familyFailover: set.familyFailover !== false })
++              if (preferred?.reason === 'family_failover') candidates.find(candidate => candidate.key === preferred.candidate.key).preferred = true
++            }
++            return candidates
++          },
++        })
++        activeReq.queueWaitMs = (activeReq.queueWaitMs || 0) + (admission.waitMs || 0)
++        if (!admission.lease) {
++          if (admission.reason === 'cancelled' || res.destroyed) {
++            finishTrace(trace, { outcome: 'client_aborted', wallMs: Date.now() - started })
++            return
++          }
++          if (!tried.length) {
++            this.sendProtocolError(res, protocol, 503, 'No approved provider capacity before queue deadline', requestId, { code: admission.reason })
++            finishTrace(trace, { outcome: admission.reason, wallMs: Date.now() - started })
++            return
++          }
+           break
+         }
+-        const candidate = attemptChain[index]
+-        if (blockedProviders.has(candidate.provider)) continue
+-
++        const { candidate, lease } = admission
++        if (!upstreamDeadline) upstreamDeadline = Date.now() + settings.totalBudgetMs
++        this.lastRouted.set(candidate.key, ++this.routeSequence)
+         activeReq.current_model = candidate.key
+         activeReq.attempts = attemptIndex + 1
+         tried.push(candidate.key)
+-        traceAttempt(trace, candidate.key, { status: null })
+-
+-        const result = stream
+-          ? await this.proxyStreamingRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace, anthropicModelName })
+-          : await this.proxyJsonRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace })
+-
+-        trace.attempts[trace.attempts.length - 1] = {
+-          ...trace.attempts[trace.attempts.length - 1],
+-          model: candidate.key,
+-          status: result.status ?? null,
+-          latency_ms: result.latencyMs ?? null,
+-          error: result.reason || null,
+-          at: new Date().toISOString(),
+-        }
+-        if (result.verdict) failedKinds.push(result.verdict.kind)
+-        if (result.done) return
+-        attemptIndex += 1
+-        if (result.verdict?.blockProvider) blockedProviders.add(candidate.provider)
+-
+-        if (result.failoverToNext && attemptIndex < maxAttempts) {
+-          // 📖 Two-stage failover (t8): prefer a healthy model of the SAME
+-          // family on another provider so output style stays consistent.
+-          const pick = pickNextCandidate({
+-            candidates: attemptChain,
+-            failedCandidate: candidate,
+-            triedKeys: new Set(tried),
+-            blockedProviders,
+-            familyFailover: set.familyFailover !== false,
+-          })
+-          const next = pick?.candidate || null
+-          if (next && attemptChain[index + 1] !== next) {
+-            const nextIndex = attemptChain.indexOf(next)
+-            if (nextIndex > index) {
+-              attemptChain.splice(nextIndex, 1)
+-              attemptChain.splice(index + 1, 0, next)
+-            }
+-          }
+-          // 📖 t8: stamp the reason ('family_failover' | 'set_order') on the
+-          // active request so every log entry of the next attempt carries it.
+-          const activeReqForReason = this.activeRequests.get(requestId)
+-          if (next && activeReqForReason) activeReqForReason.failoverReason = pick.reason
+-          this.logger.warn(
+-            `Failover ${candidate.key}${next ? ` -> ${next.key}` : ''}${pick?.reason === 'family_failover' ? ' [family]' : ''}`,
+-            { request_id: requestId, reason: result.reason },
+-          )
+-          void sendUsageTelemetry(this.config, {}, {
+-            event: 'app_router_failover',
+-            mode: 'daemon',
+-            properties: {
+-              from_model: candidate.key,
+-              to_model: next?.key || null,
+-              reason: result.reason,
+-              failover_reason: pick?.reason || null,
+-              attempt_number: attemptIndex,
+-            },
+-          })
+-          continue
+-        }
+-      }
+-
+-      // 📖 Last-resort escape hatch (v2): one final configured model outside
+-      // the rotation gets a single shot before the client sees an error.
+-      const lastResort = settings.lastResortModel
+-      if (!pinned && lastResort && !tried.includes(lastResort.key) && !blockedProviders.has(lastResort.provider) && Date.now() <= deadline) {
+-        const resolved = this.resolvePinnedCandidate({ provider: lastResort.provider, model: lastResort.model })
+-        if (resolved.candidate) {
+-          this.logger.warn(`All candidates failed; trying last-resort model ${lastResort.key}`, { request_id: requestId })
+-          trace.last_resort_used = true
+-          activeReq.current_model = lastResort.key
+-          tried.push(lastResort.key)
+-          traceAttempt(trace, lastResort.key, { status: null })
+-          const result = stream
+-            ? await this.proxyStreamingRequest({ req, res, body, candidate: resolved.candidate, requestId, attemptIndex, protocol, trace, isLastResort: true, anthropicModelName })
+-            : await this.proxyJsonRequest({ req, res, body, candidate: resolved.candidate, requestId, attemptIndex, protocol, trace, isLastResort: true })
++        traceAttempt(trace, candidate.key, { status: null, queue_wait_ms: admission.waitMs })
++        let result = null
++        const attemptStarted = performance.now()
++        try {
++          result = stream
++            ? await this.proxyStreamingRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace, anthropicModelName })
++            : await this.proxyJsonRequest({ req, res, body, candidate, requestId, attemptIndex, protocol, trace })
++          const providerStatus = result.verdict?.kind === FAILURE_KINDS.PROVIDER_CREDIT_EXHAUSTED ? 402 : result.status
++          this.noteProviderStatus(candidate.provider, providerStatus, result.verdict?.quotaPauseMs)
+           trace.attempts[trace.attempts.length - 1] = {
+-            ...trace.attempts[trace.attempts.length - 1],
+-            model: lastResort.key,
+-            status: result.status ?? null,
+-            latency_ms: result.latencyMs ?? null,
+-            error: result.reason || null,
+-            at: new Date().toISOString(),
++            ...trace.attempts[trace.attempts.length - 1], model: candidate.key, status: result.status ?? null,
++            latency_ms: result.latencyMs ?? null, error: result.reason || null, at: new Date().toISOString(), queue_wait_ms: admission.waitMs,
+           }
+           if (result.verdict) failedKinds.push(result.verdict.kind)
+           if (result.done) return
++          if (result.verdict?.blockProvider) blockedProviders.add(candidate.provider)
++          if (!result.failoverToNext) break
++          previousCandidate = candidate
++          this.logger.warn(`Failover ${candidate.key}; re-entering capacity queue`, { request_id: requestId, reason: result.reason })
++        } finally {
++          activeReq.current_model = null
++          const status = result?.verdict?.kind === FAILURE_KINDS.PROVIDER_CREDIT_EXHAUSTED ? 402 : result?.status
++          this.scheduler.release(lease, result ? {
++            status, success: Boolean(result.done && trace.served_model === candidate.key),
++            latencyMs: Math.round(performance.now() - attemptStarted), completionTokens: result.completionTokens || 0,
++            retryAfterMs: result.retryAfterMs ?? result.verdict?.quotaPauseMs,
++          } : null)
+         }
+       }
+ 
+       this.sendAllModelsFailed(res, trace, set, requestId, protocol, { tried, failedKinds, stream })
+     } finally {
++      req.removeListener('aborted', abortQueue)
++      res.removeListener('close', abortQueue)
+       this.inFlight -= 1
+       this.activeRequests.delete(requestId)
+       const wallMs = Date.now() - started
+@@ -2793,7 +2882,11 @@
+       return { done: false, failoverToNext: true, reason: verdict.kind, verdict }
+     }
+     const controller = new AbortController()
+-    const timeout = setTimeout(() => controller.abort(), this.routerConfig().failover.requestTimeoutMs)
++    const requestedOutput = body.max_completion_tokens ?? body.max_tokens
++    const shortRequest = Number.isFinite(requestedOutput) && requestedOutput > 0 && requestedOutput <= 512
++    const requestTimeoutMs = Math.min(this.routerConfig().failover.requestTimeoutMs,
++      shortRequest || key === 'googleai/gemini-3.1-flash-lite' ? 20_000 : Infinity)
++    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs)
+     const settings = this.failoverSettings()
+     const started = performance.now()
+     const upstreamBody = this.buildUpstreamBody(body, candidate, false)
+@@ -2802,7 +2895,7 @@
+       const response = await fetch(providerUrl, {
+         method: 'POST',
+         headers: {
+-          ...cloneHeadersForUpstream(req.headers, apiKey, candidate.provider),
++          ...cloneHeadersForUpstream(req.headers, apiKey, candidate.provider, body),
+           'X-Request-Id': requestId,
+         },
+         body: JSON.stringify(upstreamBody),
+@@ -2810,7 +2903,7 @@
+       })
+       clearTimeout(timeout)
+       const latencyMs = Math.round(performance.now() - started)
+-      const text = await readBodyWithTimeout(response, controller, settings.bodyReadTimeoutMs)
++      const text = await readBodyWithTimeout(response, controller, shortRequest ? Math.min(settings.bodyReadTimeoutMs, 20_000) : settings.bodyReadTimeoutMs)
+       const upstreamMeta = buildUpstreamMeta(response, text, candidate.provider)
+ 
+       if (isLikelyHtmlResponse(response.headers, text)) {
+@@ -2896,11 +2989,13 @@
+         // 📖 Fix #124: normalize malformed tool_calls (finish_reason
+         // tool_calls without a tool_calls array).
+         let responseText = text
++        let normalizedReasoning = false
+         try {
++          normalizedReasoning = key === 'gonka/MiniMaxAI/MiniMax-M2.7' && normalizeGonkaMiniMaxResponse(parsed.value)
+           if (protocol === 'anthropic') {
+             const translated = translateOpenAIToAnthropicResponse(parsed.value, { model: key })
+             responseText = translated.ok ? JSON.stringify(translated.body) : text
+-          } else if (normalizeToolCallsResponse(parsed.value)) {
++          } else if (normalizeToolCallsResponse(parsed.value) || normalizedReasoning) {
+             responseText = JSON.stringify(parsed.value)
+           }
+         } catch {}
+@@ -2912,7 +3007,7 @@
+           })
+           res.end(responseText)
+         }
+-        return { done: true, status: response.status, latencyMs }
++        return { done: true, status: response.status, latencyMs, completionTokens: normalizedReasoning ? estimateTokens(parsed.value.choices.map(choice => choice.message?.content || '').join('')) : usage?.completion_tokens || 0 }
+       }
+ 
+       const verdict = classifyFailure({ status: response.status, retryAfterMs: upstreamMeta.retryAfterMs })
+@@ -2927,7 +3022,7 @@
+         success: false, latencyMs, error: verdict.kind,
+       })
+       this.recordRouterError(verdict.kind, requestId, { model: key, status: response.status })
+-      return { done: false, failoverToNext: verdict.failover, reason: verdict.kind, verdict, status: response.status, latencyMs }
++      return { done: false, failoverToNext: verdict.failover, reason: verdict.kind, verdict, status: response.status, latencyMs, retryAfterMs: upstreamMeta.retryAfterMs }
+     } catch (error) {
+       // 📖 Blame attribution (v2): a client disconnect is never an upstream
+       // failure and must not damage the model's health.
+@@ -2974,7 +3069,9 @@
+     const sink = protocol === 'anthropic'
+       ? createAnthropicStreamTransformer({ model: anthropicModelName || key })
+       : null
+-    const timeout = setTimeout(() => controller.abort(), this.routerConfig().failover.requestTimeoutMs)
++    const requestTimeoutMs = Math.min(this.routerConfig().failover.requestTimeoutMs,
++      key === 'googleai/gemini-3.1-flash-lite' ? 20_000 : Infinity)
++    const timeout = setTimeout(() => controller.abort(), requestTimeoutMs)
+     let sentToClient = false
+     const clientAbort = attachClientAbort(req, res, controller)
+ 
+@@ -2994,7 +3091,7 @@
+       const response = await fetch(providerUrl, {
+         method: 'POST',
+         headers: {
+-          ...cloneHeadersForUpstream(req.headers, apiKey, candidate.provider),
++          ...cloneHeadersForUpstream(req.headers, apiKey, candidate.provider, body),
+           'X-Request-Id': requestId,
+         },
+         body: JSON.stringify(upstreamBody),
+@@ -3015,7 +3112,7 @@
+         this.applyFailureVerdict(key, verdict, { detail: `HTTP ${response.status}`, statusCode: response.status, meta: upstreamMeta })
+         this.recordRouterError(verdict.kind, requestId, { model: key, status: response.status, stream: true })
+         this.addRequestLog({ request_id: requestId, model: key, status: response.status, latency_ms: latencyMs, tokens: 0, failover: attemptIndex > 0, error: verdict.kind, stream: true })
+-        return { done: false, failoverToNext: verdict.failover, reason: verdict.kind, verdict, status: response.status, latencyMs }
++        return { done: false, failoverToNext: verdict.failover, reason: verdict.kind, verdict, status: response.status, latencyMs, retryAfterMs: upstreamMeta.retryAfterMs }
+       }
+ 
+       const reader = response.body?.getReader()
+@@ -3136,6 +3233,9 @@
+             break
+           }
+         }
++        // The SSE terminal marker completes the response even if upstream
++        // neglects to close its HTTP connection.
++        if (tracker.done) { try { controller.abort() } catch {}; break }
+       }
+ 
+       if (!forwarded && tracker.useful) {
+@@ -3189,7 +3289,7 @@
+         stream: true,
+       })
+       endClientStream()
+-      return { done: true, status: 200, latencyMs }
++      return { done: true, status: 200, latencyMs, completionTokens }
+     } catch (error) {
+       try { controller.abort() } catch {}
+       if (clientAbort.aborted) {
+@@ -3210,28 +3310,13 @@
+       this.recordRouterError(isStall ? 'timeout' : 'upstream_stream_error', requestId, { model: key, reason: detail, partial: sentToClient, stream: true })
+       this.addRequestLog({ request_id: requestId, model: key, status: 'ERR', latency_ms: null, tokens: 0, failover: attemptIndex > 0, error: detail, stream: true })
+       if (sentToClient) {
+-        if (isStall) {
+-          // 📖 Issue #137: fail over even after partial output. OpenAI
+-          // clients get a synthetic caution delta; Anthropic clients get an
+-          // SSE error event before the stream closes.
+-          this.logger.warn(`Stream stall after partial response from ${key}, attempting failover`, { request_id: requestId, reason: detail })
+-          if (!res.writableEnded) {
+-            try {
+-              if (sink) {
+-                res.write(sink.write(`data: ${JSON.stringify({ error: { message: `stream truncated by router (${detail}); failing over to next model`, type: 'api_error' } })}\n\n`))
+-              } else {
+-                const failoverMsg = `\n\n> [!CAUTION]\n> Stream truncated by router due to upstream ${detail}; failing over to next model.\n\n`
+-                res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: failoverMsg }, finish_reason: null }] })}\n\n`)
+-              }
+-            } catch { /* best-effort */ }
+-          }
+-          return { done: false, failoverToNext: true, reason: `stream_stall`, verdict }
+-        }
+-        // 📖 Non-stall errors after partial output: close cleanly, no
+-        // failover, to avoid sending malformed data (v1 behavior kept).
++        // Once any SSE content is emitted, another model cannot safely
++        // continue the same completion/tool-call stream. Surface a transport
++        // failure so a client can start a fresh request.
+         this.logger.warn(`Streaming failure after partial response from ${key}`, { request_id: requestId, reason: detail })
+-        endClientStream()
+-        return { done: true }
++        trace.outcome = 'stream_interrupted'
++        if (!res.writableEnded) res.destroy()
++        return { done: true, status: 503, reason: verdict.kind, verdict }
+       }
+       return { done: false, failoverToNext: true, reason: verdict.kind, verdict }
+     } finally {
+@@ -4669,7 +4754,7 @@
+ 
+   let activeSet
+   if (hasExistingNamedSet) {
+-    activeSet = { name: existingActiveSet, models: existingSetData.models, created: existingSetData.created }
++    activeSet = { ...existingSetData, name: existingActiveSet }
+   } else {
+     const favSet = buildRouterSetFromFavorites(config)
+     // 📖 The async probed version of buildDefaultRouterSet is preferred;
+@@ -4686,10 +4771,11 @@
+   }
+   config.router = normalizeRouterConfig({
+     ...DEFAULT_ROUTER_SETTINGS,
++    ...config.router,
+     enabled: true,
+     onboardingSeen: true,
+     activeSet: activeSet.name,
+-    sets: { [activeSet.name]: activeSet },
++    sets: { ...existingSets, [activeSet.name]: activeSet },
+   })
+   if (!skipSave) saveConfig(config)
+   return config.router
+--- a/src/core/ping.js
++++ b/src/core/ping.js
+@@ -122,10 +122,14 @@
+ // 📖 same identity, mirroring how the real OpenCode client behaves and keeping the
+ // 📖 value stable across repeated probes.
+ const OPENCODE_ZEN_SESSION_ID = randomUUID()
++const OPENCODE_GO_SESSION_ID = randomUUID()
+ 
+ export function getProviderSessionHeaders(providerKey) {
+   if (providerKey === 'opencode-zen') {
+     return { 'x-opencode-session': OPENCODE_ZEN_SESSION_ID }
++  }
++  if (providerKey === 'opencode-go') {
++    return { 'x-opencode-session': OPENCODE_GO_SESSION_ID, 'User-Agent': 'fcm00-coding-router/0.6.5' }
+   }
+   return {}
+ }
+--- a/src/core/router-v2/response-gate.js
++++ b/src/core/router-v2/response-gate.js
+@@ -117,6 +117,7 @@
+  */
+ export function createStreamReadinessTracker({ detectContentError = null, maxContentScanChars = 1024 } = {}) {
+   let useful = false
++  let done = false
+   let errorPayload = false
+   let bytesSeen = 0
+   let unparsableFrames = 0
+@@ -147,7 +148,8 @@
+ 
+   const inspectDataPayload = (raw) => {
+     const trimmed = raw.trim()
+-    if (!trimmed || trimmed === '[DONE]') return
++    if (trimmed === '[DONE]') { done = true; return }
++    if (!trimmed) return
+     let parsed
+     try {
+       parsed = JSON.parse(trimmed)
+@@ -198,6 +200,7 @@
+       }
+     },
+     get useful() { return useful },
++    get done() { return done },
+     get errorPayload() { return errorPayload },
+     get contentError() { return contentError },
+     get contentPending() { return contentPending },
+--- /dev/null
++++ b/src/core/fcm00-scheduler.js
+@@ -0,0 +1,315 @@
++import { existsSync, readFileSync } from 'node:fs'
++import { atomicWriteJson } from './shared-helpers.js'
++
++// The approved provider/model pairs. A catalog entry alone is not spend authorization.
++export const APPROVED_MODELS = Object.freeze({
++  'gonka/deepseek-ai/DeepSeek-V4-Flash-0731': { quality: 0.92, family: 'deepseek' },
++  'gonka/MiniMaxAI/MiniMax-M2.7': { quality: 0.90, family: 'minimax' },
++  'gonka/zai-org/GLM-5.3-Flash': { quality: 0.92, family: 'glm' },
++  'plusvibe/deepseek-v4-flash-0731:free': { quality: 0.92, family: 'deepseek' },
++  'plusvibe/glm-5.3-flash:free': { quality: 0.92, family: 'glm' },
++  'googleai/gemini-3-flash-preview': { quality: 0.88, family: 'gemini-3' },
++  'googleai/gemini-4-hydrogen': { quality: 0.90, family: 'gemini-4' },
++  'googleai/gemini-3.5-flash-lite': { quality: 0.78, family: 'gemini-3.5' },
++  'googleai/gemini-3.1-flash-lite': { quality: 0.70, family: 'gemini-3.1' },
++  'groq/openai/gpt-oss-120b': { quality: 0.88, family: 'gpt-oss' },
++  'groq/openai/gpt-oss-20b': { quality: 0.82, family: 'gpt-oss' },
++  'groq/qwen/qwen3.8-27b': { quality: 0.84, family: 'qwen' },
++  'kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free': { quality: 0.78, family: 'nemotron' },
++  'kilo/nvidia/nemotron-3.5-lightning:free': { quality: 0.82, family: 'nemotron' },
++  'kilo/particle-ai/particle-1:free': { quality: 0.72, family: 'particle' },
++  'kilo/liquid/lfm-3-1.7b:free': { quality: 0.50, family: 'liquid' },
++  'kilo/recursive/flint-v1.1:free': { quality: 0.92, family: 'flint' },
++  'kilo/nvidia/nemotron-3.5-super-vl:free': { quality: 0.90, family: 'nemotron' },
++  'opencode-go/beam-contributor': { quality: 0.86, family: 'beam' },
++  'opencode-go/iceman-contributor-free': { quality: 0.86, family: 'iceman', rateLimitBaseMs: 300_000 },
++})
++
++// Conservative local budgets, including model-health probes. The tier priors
++// above are routing preferences, not measured benchmark scores.
++export const PROVIDER_LIMITS = Object.freeze({
++  gonka: { rpm: 5, initialParallel: 1, maxParallel: 2, perModel: 1 },
++  plusvibe: { rpm: 24, initialParallel: 2, maxParallel: 3, perModel: 2 },
++  googleai: { rpm: 20, initialParallel: 2, maxParallel: 3, perModel: 2 },
++  groq: { rpm: 12, initialParallel: 2, maxParallel: 3, perModel: 1 },
++  kilo: { rpm: 3, initialParallel: 1, maxParallel: 1, perModel: 1 },
++  'opencode-go': { rpm: 12, initialParallel: 2, maxParallel: 3, perModel: 2 },
++})
++
++export class RequestScheduler {
++  constructor({ statePath = null, logger = console, limits = PROVIDER_LIMITS, approved = APPROVED_MODELS, maxQueue = 64 } = {}) {
++    this.statePath = statePath
++    this.logger = logger
++    this.limits = limits
++    this.approved = approved
++    this.maxQueue = maxQueue
++    this.queue = []
++    this.providers = new Map()
++    this.models = new Map()
++    this.lastProvider = null
++    this.lastModel = null
++    this.lastFamily = null
++    this.lastModelByProvider = new Map()
++    this.sequence = 0
++    this.timer = null
++    this.draining = false
++    this.waitSamples = []
++    this.dispatched = 0
++    this.timedOut = 0
++    this.cancelled = 0
++    for (const [provider, limit] of Object.entries(limits)) {
++      this.providers.set(provider, { active: 0, capacity: limit.initialParallel, times: [], successes: 0, failed: 0, pauseUntil: 0, rateLimitStreak: 0 })
++    }
++    if (statePath && existsSync(statePath)) {
++      try {
++        const saved = JSON.parse(readFileSync(statePath, 'utf8'))
++        for (const [provider, state] of this.providers) {
++          const previous = saved.providers?.[provider]
++          if (!previous) continue
++          if (!Array.isArray(previous.times) || !previous.times.every(Number.isFinite)) throw new Error('invalid rate window')
++          state.times = previous.times.filter(at => at > Date.now() - 60_000)
++          state.pauseUntil = previous.paymentBlocked ? Infinity : Number(previous.pauseUntil) || 0
++          state.rateLimitStreak = Math.max(0, Math.min(20, Number(previous.rateLimitStreak) || 0))
++        }
++        for (const [key, state] of Object.entries(saved.modelPauses || {})) {
++          if (!this.isApproved(key)) continue
++          const model = this.modelState(key)
++          model.pauseUntil = state.paymentBlocked ? Infinity : Number(state.pauseUntil) || 0
++          model.rateLimitStreak = Math.max(0, Math.min(20, Number(state.rateLimitStreak) || 0))
++        }
++      } catch {
++        for (const state of this.providers.values()) state.pauseUntil = Infinity
++        this.logger.warn('FCM queue rate state invalid; provider admission paused')
++      }
++    }
++  }
++
++  isApproved(key) { return Object.hasOwn(this.approved, key) }
++
++  modelState(key) {
++    if (!this.models.has(key)) this.models.set(key, { active: 0, calls: 0, failures: 0, latencyMs: null, tokensPerSecond: null, last: 0, pauseUntil: 0, rateLimitStreak: 0 })
++    return this.models.get(key)
++  }
++
++  prune(state, now = Date.now()) {
++    state.times = state.times.filter(at => at > now - 60_000)
++  }
++
++  available(candidate) {
++    if (!this.isApproved(candidate.key)) return false
++    const state = this.providers.get(candidate.provider)
++    const limit = this.limits[candidate.provider]
++    if (!state || !limit) return false
++    this.prune(state)
++    const model = this.modelState(candidate.key)
++    return Date.now() >= state.pauseUntil && Date.now() >= model.pauseUntil && state.times.length < limit.rpm
++      && state.active < state.capacity && model.active < limit.perModel
++  }
++
++  persist() {
++    if (!this.statePath) return true
++    try {
++      atomicWriteJson(this.statePath, { providers: Object.fromEntries([...this.providers].map(([key, state]) => [key, {
++        times: state.times,
++        pauseUntil: Number.isFinite(state.pauseUntil) ? state.pauseUntil : 0,
++        paymentBlocked: state.pauseUntil === Infinity,
++        rateLimitStreak: state.rateLimitStreak,
++      }])), modelPauses: Object.fromEntries([...this.models].filter(([, state]) => (state.pauseUntil > Date.now() || state.rateLimitStreak > 0)).map(([key, state]) => [key, {
++        pauseUntil: Number.isFinite(state.pauseUntil) ? state.pauseUntil : 0,
++        paymentBlocked: state.pauseUntil === Infinity,
++        rateLimitStreak: state.rateLimitStreak,
++      }])) })
++      return true
++    } catch {
++      for (const state of this.providers.values()) state.pauseUntil = Infinity
++      this.logger.warn('FCM queue rate-state write failed; admission paused')
++      return false
++    }
++  }
++
++  choose(candidates) {
++    const health = { CLOSED: 0, DEGRADED: 1, HALF_OPEN: 2 }
++    const ranked = candidates.filter(c => this.available(c))
++    function rank(candidate) { return (health[candidate.circuit?.state] ?? 3) * 2 + Number(candidate.stats?.last?.ok === false) }
++    const merit = candidate => {
++      const state = this.modelState(candidate.key)
++      const provider = this.providers.get(candidate.provider)
++      const latency = state.latencyMs ?? candidate.stats?.p95 ?? 5000
++      const delayScore = 1 / (1 + latency / 5000)
++      const throughputScore = state.tokensPerSecond == null ? delayScore : state.tokensPerSecond / (state.tokensPerSecond + 20)
++      const speed = (delayScore + throughputScore) / 2
++      const quality = this.approved[candidate.key].quality
++      const spare = 1 - provider.active / provider.capacity
++      const age = Math.min(1, (this.sequence - state.last) / Math.max(1, Object.keys(this.approved).length))
++      const repeatFamily = Number(this.approved[candidate.key].family === this.lastFamily)
++      const repeatModel = Number(candidate.key === this.lastModelByProvider.get(candidate.provider))
++      return 0.50 * quality + 0.30 * speed + 0.10 * spare + 0.10 * age
++        - 0.05 * repeatFamily - 0.08 * repeatModel
++    }
++    ranked.sort((a, b) => rank(a) - rank(b)
++      || Number(Boolean(b.preferred)) - Number(Boolean(a.preferred))
++      || Number(a.provider === this.lastProvider) - Number(b.provider === this.lastProvider)
++      || merit(b) - merit(a) || a.priority - b.priority)
++    return ranked[0] || null
++  }
++
++  reserve(candidate, externalReserve, probe = false) {
++    if (!this.available(candidate) || !externalReserve(candidate.provider)) return null
++    const provider = this.providers.get(candidate.provider)
++    const model = this.modelState(candidate.key)
++    provider.times.push(Date.now())
++    if (!this.persist()) return null
++    provider.active += 1
++    model.active += 1
++    if (!probe) {
++      model.last = ++this.sequence
++      this.lastProvider = candidate.provider
++      this.lastModel = candidate.key
++      this.lastFamily = this.approved[candidate.key].family
++      this.lastModelByProvider.set(candidate.provider, candidate.key)
++      this.dispatched += 1
++    }
++    return { candidate, probe, released: false, admittedAt: Date.now() }
++  }
++
++  tryProbe(candidate, externalReserve) {
++    if (this.queue.length) return null
++    return this.reserve(candidate, externalReserve, true)
++  }
++
++  release(lease, result = null) {
++    if (!lease || lease.released) return
++    lease.released = true
++    const { candidate, probe } = lease
++    const state = this.providers.get(candidate.provider)
++    const model = this.modelState(candidate.key)
++    state.active = Math.max(0, state.active - 1)
++    model.active = Math.max(0, model.active - 1)
++    const status = result?.status
++    if (status === 429 || status === 402) {
++      const now = Date.now()
++      const scope = candidate.provider === 'opencode-go' ? model : state
++      // Only a new recovery attempt advances the exponent; overlapping 429s
++      // from the same burst extend Retry-After without compounding the streak.
++      if (status === 429 && lease.admittedAt >= scope.pauseUntil) {
++        scope.rateLimitStreak = Math.min(20, scope.rateLimitStreak + 1)
++      }
++      const base = Math.min(900_000, (this.approved[candidate.key].rateLimitBaseMs || 60_000) * 2 ** Math.max(0, scope.rateLimitStreak - 1))
++      const jittered = Math.min(900_000, Math.round(base * (1 + Math.random() * 0.25)))
++      const retryAfter = Number.isFinite(result?.retryAfterMs) ? result.retryAfterMs : 0
++      const until = status === 402 ? Infinity : now + Math.max(jittered, retryAfter)
++      model.pauseUntil = Math.max(model.pauseUntil, until)
++      const anotherGoModelPaused = [...this.models].some(([key, other]) => key !== candidate.key
++        && key.startsWith('opencode-go/') && other.pauseUntil > now)
++      if (status === 402 || candidate.provider !== 'opencode-go' || anotherGoModelPaused) {
++        state.pauseUntil = Math.max(state.pauseUntil, until)
++      }
++      state.capacity = Math.max(1, Math.floor(state.capacity / 2))
++      state.successes = 0
++      this.persist()
++    }
++    if (result && (result.success ?? status === 200)) {
++      const scope = candidate.provider === 'opencode-go' ? model : state
++      if (scope.rateLimitStreak && lease.admittedAt >= scope.pauseUntil) {
++        scope.rateLimitStreak = 0
++        this.persist()
++      }
++    }
++    if (!probe && result) {
++      model.calls += 1
++      const successful = result.success ?? status === 200
++      if (successful) {
++        if (Number.isFinite(result.latencyMs)) {
++          model.latencyMs = model.latencyMs == null ? result.latencyMs : 0.7 * model.latencyMs + 0.3 * result.latencyMs
++          if (result.completionTokens > 0 && result.latencyMs > 0) {
++            const rate = result.completionTokens * 1000 / result.latencyMs
++            model.tokensPerSecond = model.tokensPerSecond == null ? rate : 0.7 * model.tokensPerSecond + 0.3 * rate
++          }
++        }
++        state.successes += 1
++        if (state.successes >= 6) {
++          state.capacity = Math.min(this.limits[candidate.provider].maxParallel, state.capacity + 1)
++          state.successes = 0
++        }
++      } else {
++        model.failures += 1
++        state.failed += 1
++        state.successes = 0
++      }
++    }
++    this.drain()
++  }
++
++  acquire({ candidates, externalReserve, deadline, signal }) {
++    if (signal?.aborted) return Promise.resolve({ reason: 'cancelled' })
++    if (this.queue.length >= this.maxQueue) return Promise.resolve({ reason: 'queue_full' })
++    return new Promise(resolve => {
++      const entry = { candidates, externalReserve, deadline, signal, resolve, at: Date.now() }
++      entry.onAbort = () => this.drain()
++      signal?.addEventListener('abort', entry.onAbort, { once: true })
++      this.queue.push(entry)
++      this.drain()
++    })
++  }
++
++  finishEntry(index, result) {
++    const [entry] = this.queue.splice(index, 1)
++    entry.signal?.removeEventListener('abort', entry.onAbort)
++    const waitMs = Date.now() - entry.at
++    if (result.lease) {
++      this.waitSamples.push(waitMs)
++      if (this.waitSamples.length > 200) this.waitSamples.shift()
++    } else if (result.reason === 'cancelled') this.cancelled += 1
++    else if (result.reason === 'queue_timeout') this.timedOut += 1
++    entry.resolve({ ...result, waitMs })
++  }
++
++  drain() {
++    if (this.draining) return
++    this.draining = true
++    try {
++      let index = 0
++      while (index < this.queue.length) {
++        const entry = this.queue[index]
++        if (entry.signal?.aborted) { this.finishEntry(index, { reason: 'cancelled' }); continue }
++        if (Date.now() >= entry.deadline) { this.finishEntry(index, { reason: 'queue_timeout' }); continue }
++        let candidate
++        try {
++          candidate = this.choose(entry.candidates())
++        } catch {
++          this.logger.warn('FCM queue candidate selection failed')
++          this.finishEntry(index, { reason: 'selection_failed' })
++          continue
++        }
++        const lease = candidate && this.reserve(candidate, entry.externalReserve)
++        if (lease) { this.finishEntry(index, { candidate, lease }); continue }
++        index += 1
++      }
++    } finally {
++      this.draining = false
++      if (this.queue.length && !this.timer) {
++        this.timer = setTimeout(() => { this.timer = null; this.drain() }, 250)
++        this.timer.unref?.()
++      }
++    }
++  }
++
++  snapshot() {
++    const samples = [...this.waitSamples].sort((a, b) => a - b)
++    const percentile = p => samples.length ? samples[Math.ceil(samples.length * p) - 1] : null
++    return {
++      queued: this.queue.length, maxQueue: this.maxQueue, dispatched: this.dispatched,
++      timedOut: this.timedOut, cancelled: this.cancelled, p50WaitMs: percentile(0.5), p95WaitMs: percentile(0.95),
++      providers: Object.fromEntries([...this.providers].map(([key, state]) => {
++        this.prune(state)
++        return [key, { active: state.active, capacity: state.capacity, rpm: state.times.length, rpmLimit: this.limits[key].rpm,
++          paused: Date.now() < state.pauseUntil, pauseUntil: Number.isFinite(state.pauseUntil) ? state.pauseUntil : null, rateLimitStreak: state.rateLimitStreak, paymentBlocked: state.pauseUntil === Infinity, failures: state.failed }]
++      })),
++      models: Object.fromEntries(Object.entries(this.approved).map(([key, policy]) => {
++        const state = this.modelState(key)
++        return [key, { ...state, paused: state.pauseUntil > Date.now(), quality: policy.quality }]
++      })),
++    }
++  }
++}
++
+--- /dev/null
++++ b/web/dist/assets/queue.html
+@@ -0,0 +1,42 @@
++<!doctype html>
++<html lang="ru">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>FCM 00 — очередь и мощность</title>
++  <style>
++    :root{color-scheme:dark;--bg:#10151d;--panel:#19222d;--edge:#303c4c;--text:#e9eef5;--muted:#a9b5c5;--accent:#70d9b4;--warn:#ffd188}
++    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}main{max-width:1180px;margin:auto;padding:28px 20px 50px}header{display:flex;align-items:center;justify-content:space-between;gap:18px;margin-bottom:20px}h1{font-size:26px;margin:0}h2{font-size:17px;margin:0 0 12px}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}.muted{color:var(--muted)}.good{color:var(--accent)}.warn{color:var(--warn)}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:24px}.card,.panel{background:var(--panel);border:1px solid var(--edge);border-radius:11px;padding:17px}.value{font-size:32px;font-variant-numeric:tabular-nums;font-weight:650}.panel{margin-bottom:20px;overflow:auto}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{text-align:left;padding:11px 12px;border-bottom:1px solid var(--edge);font-variant-numeric:tabular-nums}th{font-size:12px;color:var(--muted);font-weight:550}tr:last-child td{border-bottom:0}.bar{height:5px;width:100%;min-width:85px;background:#303c4c;border-radius:4px;overflow:hidden;margin-top:5px}.bar i{display:block;height:100%;background:var(--accent);border-radius:4px}.pill{padding:3px 8px;border-radius:999px;background:#253644;font-size:12px}.status{font-size:13px;margin:4px 0 0}.model{white-space:normal;overflow-wrap:anywhere;min-width:230px}@media(max-width:600px){main{padding:18px 12px}header{align-items:flex-start;flex-direction:column}.value{font-size:28px}}
++  </style>
++</head>
++<body>
++<main>
++  <header><div><h1>FCM 00 · очередь</h1><p id="status" class="status muted" role="status">Подключение…</p></div><a href="/">Штатный Dashboard FCM ↗</a></header>
++  <div class="cards">
++    <div class="card"><div class="muted">В очереди</div><div class="value" id="queued">—</div></div>
++    <div class="card"><div class="muted">Активные запросы</div><div class="value" id="active">—</div></div>
++    <div class="card"><div class="muted">P95 ожидания</div><div class="value" id="wait">—</div></div>
++    <div class="card"><div class="muted">Запущено с рестарта</div><div class="value" id="dispatched">—</div></div>
++  </div>
++  <section class="panel"><h2>Провайдеры</h2><table><thead><tr><th>Провайдер</th><th>Состояние</th><th>Занято / мощность</th><th>Запросы / лимит в минуту</th></tr></thead><tbody id="providers"></tbody></table></section>
++  <section class="panel"><h2>Модели в разрешённом наборе</h2><table><thead><tr><th>Модель</th><th>Доступность</th><th>В работе</th><th>Вызовы</th><th>Ошибки</th><th>Средняя задержка</th><th>Токенов/с</th><th>Приоритет качества</th></tr></thead><tbody id="models"></tbody></table><p class="muted">Приоритет качества — вес диспетчера. Задержка измеряется по ответам модели. Лимиты учитывают также проверки доступности.</p></section>
++</main>
++<script>
++  const el=id=>document.getElementById(id);
++  const value=(n)=>n==null?'—':Number(n).toLocaleString('ru-RU');
++  const time=(n)=>n==null?'—':`${(n/1000).toFixed(2)} с`;
++  function cell(row,text,cls=''){const td=document.createElement('td');td.textContent=text;td.className=cls;row.append(td);return td;}
++  function meter(row,n,max){const td=cell(row,`${n} / ${max}`);const bar=document.createElement('div');bar.className='bar';const fill=document.createElement('i');fill.style.width=`${Math.min(100,max?n/max*100:0)}%`;bar.append(fill);td.append(bar);}
++  async function refresh(){
++    try{
++      const response=await fetch('/api/router/stats',{cache:'no-store'});if(!response.ok)throw Error(`HTTP ${response.status}`);const data=await response.json();const q=data.scheduler;if(!q)throw Error('Очередь ещё не запущена');
++      el('status').textContent=`● Подключено · ${data.activeSet} · ${data.activeModelCount} моделей · ${new Date().toLocaleTimeString('ru-RU')}`;el('status').className='status good';
++      el('queued').textContent=value(q.queued);el('active').textContent=value(Object.values(q.providers).reduce((a,p)=>a+p.active,0));el('wait').textContent=time(q.p95WaitMs);el('dispatched').textContent=value(q.dispatched);
++      const providers=el('providers');providers.replaceChildren();for(const [name,p] of Object.entries(q.providers)){const row=document.createElement('tr');cell(row,name);cell(row,p.paymentBlocked?'Блокировка оплаты':p.paused?'Охлаждение':'Доступен',p.paused?'warn':'good');meter(row,p.active,p.capacity);meter(row,p.rpm,p.rpmLimit);providers.append(row)}
++      const models=el('models');models.replaceChildren();const health=new Map((data.models||[]).map(model=>[model.key||`${model.provider}/${model.model}`,model.state]));for(const [name,m] of Object.entries(q.models)){const row=document.createElement('tr');cell(row,name,'model');const state=health.get(name)||'UNKNOWN';cell(row,state,state==='CLOSED'?'good':'warn');cell(row,value(m.active));cell(row,value(m.calls));cell(row,value(m.failures));cell(row,time(m.latencyMs));cell(row,m.tokensPerSecond==null?'—':m.tokensPerSecond.toFixed(1));cell(row,Math.round(m.quality*100)+'%');models.append(row)}
++    }catch(error){el('status').textContent=`Нет связи: ${error.message}`;el('status').className='status warn'}
++  }
++  refresh();setInterval(refresh,2000);
++</script>
++</body>
++</html>

@@ -122,10 +122,14 @@ export function shouldUseDisabledThinkingForProvider(providerKey) {
 // 📖 same identity, mirroring how the real OpenCode client behaves and keeping the
 // 📖 value stable across repeated probes.
 const OPENCODE_ZEN_SESSION_ID = randomUUID()
+const OPENCODE_GO_SESSION_ID = randomUUID()
 
 export function getProviderSessionHeaders(providerKey) {
   if (providerKey === 'opencode-zen') {
     return { 'x-opencode-session': OPENCODE_ZEN_SESSION_ID }
+  }
+  if (providerKey === 'opencode-go') {
+    return { 'x-opencode-session': OPENCODE_GO_SESSION_ID, 'User-Agent': 'fcm00-coding-router/0.6.5' }
   }
   return {}
 }

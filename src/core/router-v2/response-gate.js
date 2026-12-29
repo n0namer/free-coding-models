@@ -117,6 +117,7 @@ export function validateChatCompletionPayload(payload, { mode = 'strict' } = {})
  */
 export function createStreamReadinessTracker({ detectContentError = null, maxContentScanChars = 1024 } = {}) {
   let useful = false
+  let done = false
   let errorPayload = false
   let bytesSeen = 0
   let unparsableFrames = 0
@@ -147,7 +148,8 @@ export function createStreamReadinessTracker({ detectContentError = null, maxCon
 
   const inspectDataPayload = (raw) => {
     const trimmed = raw.trim()
-    if (!trimmed || trimmed === '[DONE]') return
+    if (trimmed === '[DONE]') { done = true; return }
+    if (!trimmed) return
     let parsed
     try {
       parsed = JSON.parse(trimmed)
@@ -198,6 +200,7 @@ export function createStreamReadinessTracker({ detectContentError = null, maxCon
       }
     },
     get useful() { return useful },
+    get done() { return done },
     get errorPayload() { return errorPayload },
     get contentError() { return contentError },
     get contentPending() { return contentPending },
