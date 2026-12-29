@@ -81,6 +81,38 @@ export function traceAttempt(trace, model, { status = null, latencyMs = null, er
   trace.total_attempts = trace.attempts.length
 }
 
+const OUTPUT_LIMIT_KEYS = new Set(['max_tokens', 'max_completion_tokens'])
+const FINISH_REASONS = new Set(['stop', 'length', 'tool_calls', 'content_filter', 'function_call'])
+const USAGE_KEYS = ['prompt_tokens', 'completion_tokens', 'total_tokens']
+
+/** Record only bounded scalar metadata from one non-stream upstream attempt. */
+export function recordAttemptMetadata(trace, attemptIndex, metadata = {}) {
+  const attempt = trace?.attempts?.[attemptIndex]
+  if (!attempt || !metadata || typeof metadata !== 'object') return
+
+  if (Object.hasOwn(metadata, 'outputLimitKey') || Object.hasOwn(metadata, 'outputLimit')) {
+    const key = OUTPUT_LIMIT_KEYS.has(metadata.outputLimitKey) ? metadata.outputLimitKey : null
+    const value = typeof metadata.outputLimit === 'number' && Number.isFinite(metadata.outputLimit) && metadata.outputLimit >= 0
+      ? metadata.outputLimit
+      : null
+    attempt.output_limit_key = key && value !== null ? key : null
+    attempt.output_limit = key && value !== null ? value : null
+  }
+
+  if (Object.hasOwn(metadata, 'finishReason')) {
+    attempt.finish_reason = FINISH_REASONS.has(metadata.finishReason) ? metadata.finishReason : null
+  }
+
+  if (Object.hasOwn(metadata, 'usage')) {
+    const usage = metadata.usage
+    const valid = usage && typeof usage === 'object' && USAGE_KEYS.every((key) =>
+      typeof usage[key] === 'number' && Number.isFinite(usage[key]) && usage[key] >= 0)
+    attempt.usage = valid
+      ? Object.fromEntries(USAGE_KEYS.map((key) => [key, Math.round(usage[key])]))
+      : null
+  }
+}
+
 /**
  * 📖 Close the trace. `outcome` is one of: 'served' | 'all_failed' |
  * 'client_aborted' | 'rejected' | 'overloaded'.

@@ -766,6 +766,48 @@ test('v2 exposes decision headers and persists the request chain to history', as
   })
 })
 
+test('non-stream history stores sanitized output-limit, finish, and usage metadata', async () => {
+  await withMockProvider(() => ({
+    body: {
+      id: 'chatcmpl-metadata-test',
+      choices: [{ finish_reason: 'length', message: { role: 'assistant', content: 'mock-only response text' } }],
+      usage: { prompt_tokens: 17, completion_tokens: 1024, total_tokens: 1041 },
+    },
+  }), async (groqProvider) => {
+    await withSourceUrls({ groq: groqProvider.url }, async () => {
+      const model = TEST_MODELS.groq
+      const config = buildRouterV2TestConfig([{ provider: 'groq', model, priority: 1 }], { maxRetries: 0 })
+      await withRouterV2TestServer(config, async ({ baseUrl }) => {
+        const response = await postChat(baseUrl, { max_tokens: 1024 }, { 'x-request-id': 'compaction-capture-test' })
+        assert.equal(response.status, 200)
+        assert.equal(groqProvider.requests[0].body.max_tokens, 1024)
+
+        const historyResponse = await fetch(`${baseUrl}/api/router-v2/history?limit=1`)
+        const history = await historyResponse.json()
+        assert.equal(history.entries.length, 1)
+        const entry = history.entries[0]
+        assert.equal(entry.request_id, 'compaction-capture-test')
+        assert.equal(entry.served_model, `groq/${model}`)
+        assert.equal(entry.attempts[0].model, `groq/${model}`)
+        assert.equal(entry.attempts[0].status, 200)
+        assert.equal(entry.attempts[0].output_limit_key, 'max_tokens')
+        assert.equal(entry.attempts[0].output_limit, 1024)
+        assert.equal(entry.attempts[0].finish_reason, 'length')
+        assert.deepEqual(entry.attempts[0].usage, {
+          prompt_tokens: 17,
+          completion_tokens: 1024,
+          total_tokens: 1041,
+        })
+
+        const serialized = JSON.stringify(entry)
+        assert.equal(serialized.includes('mock-only response text'), false)
+        assert.equal(serialized.includes('"messages"'), false)
+        assert.equal(serialized.includes('Authorization'), false)
+      })
+    })
+  })
+})
+
 // ─── 8. Pinned model (fcm:@provider/model) ──────────────────────────────────
 
 test('v2 pinned model routes to exactly that model with failover disabled', async () => {

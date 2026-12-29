@@ -92,7 +92,7 @@ import {
 // internally while keeping every v1 endpoint, flag and port.
 import { classifyFailure, classifyStatus, clientStatusForKind, FAILURE_KINDS } from './router-v2/failure-classifier.js'
 import { validateChatCompletionPayload, createStreamReadinessTracker, estimateTokens } from './router-v2/response-gate.js'
-import { createDecisionTrace, traceSkip, traceAttempt, finishTrace, decisionHeaderValue, traceSummary } from './router-v2/decision-trace.js'
+import { createDecisionTrace, traceSkip, traceAttempt, recordAttemptMetadata, finishTrace, decisionHeaderValue, traceSummary } from './router-v2/decision-trace.js'
 import { BreakerStore } from './router-v2/breaker-store.js'
 import { RequestHistory } from './router-v2/request-history.js'
 import {
@@ -2890,6 +2890,12 @@ export class RouterRuntime {
     const settings = this.failoverSettings()
     const started = performance.now()
     const upstreamBody = this.buildUpstreamBody(body, candidate, false)
+    const outputLimitKey = ['max_completion_tokens', 'max_tokens'].find((name) =>
+      typeof upstreamBody[name] === 'number' && Number.isFinite(upstreamBody[name]) && upstreamBody[name] >= 0) || null
+    recordAttemptMetadata(trace, attemptIndex, {
+      outputLimitKey,
+      outputLimit: outputLimitKey ? upstreamBody[outputLimitKey] : null,
+    })
     const clientAbort = attachClientAbort(req, res, controller)
     try {
       const response = await fetch(providerUrl, {
@@ -2923,6 +2929,11 @@ export class RouterRuntime {
           this.addRequestLog({ request_id: requestId, model: key, status: 502, latency_ms: latencyMs, tokens: 0, failover: attemptIndex > 0, error: 'upstream_invalid_json' })
           return { done: false, failoverToNext: true, reason: verdict.kind, verdict, status: 502, latencyMs }
         }
+        const usage = extractUsage(parsed.value)
+        recordAttemptMetadata(trace, attemptIndex, {
+          finishReason: parsed.value.choices?.[0]?.finish_reason,
+          usage,
+        })
         // 📖 THE v2 content gate: a 200 only counts as success when the
         // payload holds real content. Empty choices, embedded error objects
         // and content-less answers fail over (v1 served those as successes).
@@ -2957,7 +2968,6 @@ export class RouterRuntime {
         }
 
         this.markSuccess(key, latencyMs)
-        const usage = extractUsage(parsed.value)
         this.tokenTracker.record(candidate.provider, candidate.model, usage)
         this.recordRuntimeCall({ providerKey: candidate.provider, modelId: candidate.model, success: true, latencyMs, usage })
         this.totalRequestsRouted += 1
